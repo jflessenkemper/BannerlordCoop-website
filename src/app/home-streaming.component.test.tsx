@@ -2,7 +2,7 @@
 import { PassThrough } from "node:stream";
 import { renderToPipeableStream } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Home from "./page";
+import Home from "@/app/(home)/page";
 import { getNetworkStats, type NetworkStats } from "./lib/network-stats";
 import { LocalizationProvider } from "./lib/localization/client";
 import common from "./lib/localization/dictionaries/en/common.json";
@@ -13,7 +13,7 @@ vi.mock("@/app/lib/supabase/server", () => ({ getSupabaseServerClient: async () 
 vi.mock("@/app/lib/network-stats", () => ({ getNetworkStats: vi.fn() }));
 vi.mock("@/app/lib/roadmap", () => ({ getRoadmap: async () => [] }));
 vi.mock("@/app/lib/homepage-videos", () => ({ getHomepageVideos: async () => [] }));
-vi.mock("@/app/lib/youtube", () => ({ getYouTubeCreators: async () => [] }));
+vi.mock("@/app/lib/homepage-creators", () => ({ getHomepageCreators: async () => [] }));
 
 afterEach(() => vi.resetAllMocks());
 

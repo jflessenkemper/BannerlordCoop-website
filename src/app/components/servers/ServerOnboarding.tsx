@@ -12,6 +12,9 @@ import { clearOnboardingIntent, onboardingIntentKey, readOnboardingIntent, store
 import { normalizeOnboardingName, type OnboardingReleaseChannel, type OnboardingIntent, type OnboardingResult, type OnboardingSummary } from "../../../../supabase/functions/_shared/server-onboarding-contract";
 import { HOSTING_CONTINENTS, HOSTING_REGIONS, type HostingContinent, type HostingRegionDefinition } from "../../../../supabase/functions/_shared/hosting-regions";
 import { localizedContinentLabel, localizedRegionLabel } from "@/app/lib/hosting/region-labels";
+import { NIGHTLY_INSTALLER_GUIDE_URL } from "@/app/lib/nightly/links";
+import { tabKeyStep } from "@/app/lib/tab-navigation";
+import { useModalDialog } from "@/app/lib/use-modal-dialog";
 
 const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold focus-visible:ring-offset-2 focus-visible:ring-offset-surface";
 const primaryButton = `inline-flex min-h-11 items-center justify-center gap-2 rounded-sm bg-gold px-5 py-3 font-label text-sm font-semibold uppercase tracking-[0.1em] text-background transition-colors hover:bg-[#c3b07b] disabled:cursor-not-allowed disabled:opacity-60 ${focusRing}`;
@@ -220,17 +223,6 @@ function activeContinent(continents: readonly ContinentTab[], selected: string |
     if (firstEnabled >= 0) return firstEnabled;
     return 0;
 }
-/** Maps a tab-navigation key to the next enabled-tab position, wrapping at both ends; null for other keys. */
-function continentStep(key: string, position: number, count: number): number | null {
-    if (count === 0) return null;
-    switch (key) {
-        case "Home": return 0;
-        case "End": return count - 1;
-        case "ArrowRight": return (position + 1) % count;
-        case "ArrowLeft": return (position + count - 1) % count;
-        default: return null;
-    }
-}
 
 /** Collects validated server details while preserving native dialog focus and submission rules. */
 function SetupDialog({ summary, catalog, canOffer, disabled, pending, result, recovery, onSubmit, onRequest, onDismiss, onRefresh, fallbackFocus }: {
@@ -242,7 +234,6 @@ function SetupDialog({ summary, catalog, canOffer, disabled, pending, result, re
     const nameRef = useRef<HTMLInputElement>(null);
     const resultRef = useRef<HTMLDivElement>(null);
     const closeRef = useRef<HTMLButtonElement>(null);
-    const fallback = useRef(fallbackFocus);
     const [name, setName] = useState("");
     const [releaseChannel, setReleaseChannel] = useState<OnboardingReleaseChannel>("stable");
     const [selected, setSelected] = useState<string | null>(() => offeredRegions(summary, catalog)[0] ?? null);
@@ -259,22 +250,7 @@ function SetupDialog({ summary, catalog, canOffer, disabled, pending, result, re
     // An outstanding request for any other region, including one no longer offered, is replaced on request.
     const priorRequest = summary?.regions.find((region) => region.request !== null && region.region !== selected)?.request
         ?? summary?.otherRequests[0] ?? null;
-    useEffect(() => {
-        const dialog = dialogRef.current!;
-        const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        const restoreFallback = fallback.current;
-        const previousOverflow = document.body.style.overflow;
-        document.body.style.overflow = "hidden";
-        dialog.showModal();
-        nameRef.current?.focus();
-        return () => {
-            dialog.close();
-            document.body.style.overflow = previousOverflow;
-            const canRestore = previousFocus?.isConnected && !previousFocus.matches(":disabled");
-            if (canRestore) previousFocus.focus();
-            if (!canRestore || document.activeElement !== previousFocus) restoreFallback();
-        };
-    }, []);
+    useModalDialog(dialogRef, nameRef, fallbackFocus);
     useEffect(() => {
         if (result) resultRef.current?.focus();
         else if (pending) closeRef.current?.focus();
@@ -337,7 +313,7 @@ function SetupDialog({ summary, catalog, canOffer, disabled, pending, result, re
                                 <div className="relative mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">{(["stable", "nightly"] as const).map((channel) => <label key={channel} className={`group flex max-sm:relative cursor-pointer items-start gap-2 rounded-sm border p-3 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-gold ${releaseChannel === channel ? "border-gold bg-gold/10" : "border-white/15 bg-surface"}`}>
                                     <input type="radio" name="release-channel" value={channel} checked={releaseChannel === channel} onChange={() => setReleaseChannel(channel)} aria-describedby={`release-${channel}-description`} className="mt-1 size-3.5 shrink-0 accent-gold" />
                                     <span className="flex items-center gap-1.5 text-sm font-medium">{t(`release.${channel}`)} <CircleHelp aria-hidden="true" className="size-3.5 text-gold/70" /></span>
-                                    <span id={`release-${channel}-description`} role="tooltip" className="pointer-events-none absolute inset-x-0 bottom-full z-20 mb-2 hidden border border-white/15 bg-background px-3 py-2 text-xs font-normal leading-5 text-foreground shadow-xl group-hover:block group-focus-within:block">{releaseChannelInfo[channel]}{channel === "nightly" && <>{" "}{t("onboarding.nightlyTooltipUpdate")} {t("onboarding.nightlyTooltipPrefix")}<Link className="pointer-events-auto text-gold underline" href="https://discord.com/channels/709516043332354119/1058155634702434355/1539466223916421201" target="_blank" rel="noreferrer">{t("onboarding.nightlyTooltipHere")}</Link>{t("onboarding.nightlyTooltipSuffix")}</>}</span>
+                                    <span id={`release-${channel}-description`} role="tooltip" className="pointer-events-none absolute inset-x-0 bottom-full z-20 mb-2 hidden border border-white/15 bg-background px-3 py-2 text-xs font-normal leading-5 text-foreground shadow-xl group-hover:block group-focus-within:block">{releaseChannelInfo[channel]}{channel === "nightly" && <>{" "}{t("onboarding.nightlyTooltipUpdate")} {t("onboarding.nightlyTooltipPrefix")}<Link className="pointer-events-auto text-gold underline" href={NIGHTLY_INSTALLER_GUIDE_URL} target="_blank" rel="noreferrer">{t("onboarding.nightlyTooltipHere")}</Link>{t("onboarding.nightlyTooltipSuffix")}</>}</span>
                                 </label>)}</div>
                                 <p className="mt-3 text-xs leading-5 text-foreground-muted">{t("onboarding.releaseAvailabilityHint")}</p>
                             </div></div>
@@ -352,7 +328,7 @@ function SetupDialog({ summary, catalog, canOffer, disabled, pending, result, re
                                 tabIndex={continent === index ? 0 : -1} disabled={!item.regions.length}
                                 onClick={() => { setSelected(item.regions[0]); setReplacement(null); setError(""); }}
                                 onKeyDown={(event) => {
-                                    const step = continentStep(event.key, enabledContinents.indexOf(continent), enabledContinents.length);
+                                    const step = tabKeyStep(event.key, enabledContinents.indexOf(continent), enabledContinents.length);
                                     if (step === null) return;
                                     event.preventDefault();
                                     const next = enabledContinents[step];

@@ -8,6 +8,7 @@ import { createRegionRequestNotifier, type RegionRequestNotifier } from "../_sha
 
 const REQUEST_ID = "11111111-1111-4111-8111-111111111111";
 const TOKEN = "access-token-with-enough-characters";
+const SERVICE_ROLE_KEY = "synthetic-service-role-key";
 const ORIGIN = "https://bannerlordcoop.com";
 const ADMIN = {
     id: "22222222-2222-4222-8222-222222222222",
@@ -63,6 +64,24 @@ test("reauthenticates a Discord Admin and forwards the closed envelope", async (
     assert.match(calls[1]?.body ?? "", new RegExp(REQUEST_ID, "u"));
 });
 
+test("forwards and exposes the Retry-After header on an upstream VPS throttle", async () => {
+    const request = { version: 1, requestId: REQUEST_ID, operation: "vps-hosts",
+        input: { includeLiveData: true, includeProviderInventory: false, storedAfter: "cursor" } };
+    const throttle = { version: 1, requestId: REQUEST_ID, ok: false,
+        error: { code: "rate_limited", message: "Try again shortly.", retryable: true } };
+    const handler = createHandler(async (input, init) => {
+        if (String(input).endsWith("/auth/v1/user")) return Response.json(ADMIN);
+        assert.equal(String(input), "https://control-plane.example.test/v1/admin/control-plane");
+        assert.deepEqual(JSON.parse(String(init?.body)), request);
+        return Response.json(throttle, { status: 429, headers: { "Retry-After": "30" } });
+    });
+    const response = await handler(adminRequest(JSON.stringify(request)));
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("retry-after"), "30");
+    assert.equal(response.headers.get("access-control-expose-headers"), "retry-after");
+    assert.deepEqual(await response.json(), throttle);
+});
+
 test("reports only its measured authentication and complete upstream durations", async (context) => {
     const times = [100, 127, 228];
     context.mock.method(performance, "now", () => times.shift() ?? 228);
@@ -88,7 +107,7 @@ test("rejects non-admin sessions before the upstream call", async () => {
             assert.match(String(input), /\/auth\/v1\/user$/u);
             return Response.json(user);
         });
-        const response = await handler(adminRequest());
+        const response = await handler(adminRequest(regionRequestsRequest));
         assert.equal(response.status, 403);
         assert.equal(response.headers.get("server-timing"), null);
         assert.equal(calls, 1);
@@ -124,6 +143,7 @@ function createHandler(fetchImplementation: typeof fetch, defaultContext = true,
         allowedOrigins: [ORIGIN, "https://bannerlordcoop.netlify.app"],
         supabaseUrl: "https://project.supabase.co",
         supabasePublishableKey: "publishable-key-with-enough-characters",
+        supabaseServiceRoleKey: SERVICE_ROLE_KEY,
         controlPlaneAdminUrl: "https://control-plane.example.test",
         fetchImplementation: (input, init) => defaultContext && String(input).endsWith("/rpc/website_session_context") ? Promise.resolve(Response.json({ impersonationId: null })) : fetchImplementation(input, init),
         notifyRegionRequest,
@@ -428,6 +448,87 @@ test("a completed context is not expired by its fetch timer while the verified u
         finishUser(Response.json(ADMIN));
         assert.equal((await pending).status, 200);
     } finally { AbortSignal.timeout = originalTimeout; }
+});
+
+const regionRequestsRequest = JSON.stringify({
+    version: 1, requestId: REQUEST_ID, operation: "region-requests", input: { cursor: null, limit: 100 },
+});
+
+test("resolves labels only for website accounts on the authorized region request page", async () => {
+    const accountId = "33333333-3333-4333-8333-333333333333";
+    const missingAccountId = "44444444-4444-4444-8444-444444444444";
+    const email = "requester@example.test";
+    const storedEmail = "old-requester@example.test";
+    const request = {
+        requestId: REQUEST_ID, guildId: "709516043332354119", discordUserId: accountId,
+        region: "germany", status: "outstanding", createdAt: "2026-10-08T12:00:00.000Z",
+        requesterEmail: storedEmail, allocatedRegions: ["france"], notifiedAt: null,
+    };
+    const legacyId = "123456789012345678";
+    const nextCursor = "next-region-request";
+    let labelReads = 0;
+    const handler = createHandler(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/auth/v1/user")) return Response.json(ADMIN);
+        assert.equal(init?.method, "POST");
+        const headers = new Headers(init?.headers);
+        if (url === "https://project.supabase.co/rest/v1/rpc/admin_vps_owner_labels") {
+            labelReads++;
+            assert.equal(headers.get("apikey"), SERVICE_ROLE_KEY);
+            assert.equal(headers.get("authorization"), `Bearer ${SERVICE_ROLE_KEY}`);
+            assert.equal(headers.get("content-type"), "application/json");
+            assert.deepEqual(JSON.parse(String(init?.body)), { p_account_ids: [accountId, missingAccountId] });
+            return Response.json([{ account_id: accountId, label: email }]);
+        }
+        assert.equal(url, "https://control-plane.example.test/v1/admin/control-plane");
+        assert.equal(headers.get("authorization"), `Bearer ${TOKEN}`);
+        assert.equal(init?.body, regionRequestsRequest);
+        return Response.json({ version: 1, requestId: REQUEST_ID, ok: true, result: {
+            items: [
+                request,
+                { ...request, requestId: "22222222-2222-4222-8222-222222222222", requesterEmail: null },
+                { ...request, requestId: "33333333-3333-4333-8333-333333333333", discordUserId: missingAccountId, requesterEmail: null },
+                { ...request, requestId: "44444444-4444-4444-8444-444444444444", discordUserId: legacyId, requesterEmail: null },
+            ],
+            nextCursor,
+        } });
+    });
+    const response = await handler(adminRequest(regionRequestsRequest));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(labelReads, 1);
+    const payload = await response.text();
+    assert.ok(!payload.includes(storedEmail));
+    const projected = {
+        requestId: REQUEST_ID, discordUserId: request.discordUserId, region: request.region,
+        createdAt: request.createdAt, allocatedRegions: request.allocatedRegions, notifiedAt: null,
+    };
+    assert.deepEqual(JSON.parse(payload), { version: 1, requestId: REQUEST_ID, ok: true, result: {
+        items: [
+            { ...projected, requesterLabel: email, canNotify: true },
+            { ...projected, requestId: "22222222-2222-4222-8222-222222222222", requesterLabel: email, canNotify: false },
+            { ...projected, requestId: "33333333-3333-4333-8333-333333333333", discordUserId: missingAccountId, requesterLabel: null, canNotify: false },
+            { ...projected, requestId: "44444444-4444-4444-8444-444444444444", discordUserId: legacyId, requesterLabel: legacyId, canNotify: false },
+        ],
+        nextCursor,
+    } });
+});
+
+test("keeps region notification claim and release operations internal", async () => {
+    let upstreamCalls = 0;
+    const handler = createHandler(async input => {
+        if (String(input).endsWith("/auth/v1/user")) return Response.json(ADMIN);
+        upstreamCalls++;
+        return Response.json({});
+    });
+    for (const operation of ["claim-region-request-notification", "release-region-request-notification"]) {
+        const response = await handler(adminRequest(JSON.stringify({
+            version: 1, requestId: REQUEST_ID, operation, input: { requestId: REQUEST_ID },
+        })));
+        assert.equal(response.status, 400);
+        assert.equal((await response.json()).error.code, "invalid_request");
+    }
+    assert.equal(upstreamCalls, 0);
 });
 
 test("notifies a region requester through internal claim operations and returns the browser envelope", async () => {

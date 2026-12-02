@@ -12,8 +12,8 @@ vi.mock("@/app/lib/control-plane/client", async (importOriginal) => ({
 vi.mock("@/app/lib/supabase/client", () => ({ getSupabaseBrowserClient: () => ({ auth: { getSession: session } }) }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh, push }) }));
 const servers: AdminActionField = { name: "serverId", label: "Server", kind: "server", required: true, options: [
-    { label: "Alpha", value: "server-a", updatedAt: "2026-09-06T12:00:00Z", releaseChannel: "stable" },
-    { label: "Bravo", value: "server-b", updatedAt: "2026-09-06T12:00:00Z", releaseChannel: "nightly" },
+    { label: "Alpha", value: "server-a", updatedAt: "2026-09-06T12:00:00Z" },
+    { label: "Bravo", value: "server-b", updatedAt: "2026-09-06T12:00:00Z" },
 ] };
 const backup: Backup = { backupId: "backup-a", serverId: "server-a", backupType: "manual", byteSize: 1024,
     buildId: "stable-build", saveId: null, createdAt: "2026-09-06T12:00:00Z", retentionExpiresAt: "2099-09-06T12:00:00Z",
@@ -36,6 +36,25 @@ async function select(name: string, index: number) {
     await act(async () => { element.selectedIndex = index; element.dispatchEvent(new Event("change", { bubbles: true })); });
 }
 function submit() { return container.querySelector<HTMLButtonElement>('button[type="submit"]')!; }
+it("continues batch maintenance with the same request ID and resumes an interrupted page", async () => {
+    const first = "00000000-0000-4000-8000-000000000001";
+    const second = "00000000-0000-4000-8000-000000000002";
+    request.mockResolvedValueOnce({ nextCursor: first }).mockRejectedValueOnce(new Error("Temporary failure"))
+        .mockResolvedValueOnce({ nextCursor: second }).mockResolvedValueOnce({ nextCursor: null });
+    await act(async () => root.render(<ControlPlaneActionCard operation="batch-maintenance" title="Batch" description="Batch maintenance"
+        fields={[{ name: "releaseChannel", label: "Channel", kind: "select", valueType: "nullable", options: [] },
+            { name: "reason", label: "Reason", kind: "textarea", defaultValue: "Scheduled maintenance" }]} />));
+    await act(async () => container.querySelector("form")!.requestSubmit());
+    expect(container.textContent).toContain("Temporary failure");
+    await act(async () => container.querySelector("form")!.requestSubmit());
+    const requestId = request.mock.calls[0]?.[0].requestId;
+    const input = { reason: "Scheduled maintenance", releaseChannel: null };
+    expect(request.mock.calls.map(([options]) => options)).toEqual([input, { ...input, cursor: first },
+        { ...input, cursor: first }, { ...input, cursor: second }].map(page => ({
+        accessToken: "test-only", requestId, operation: "batch-maintenance", input: page,
+    })));
+    expect(refresh).toHaveBeenCalledOnce();
+});
 it("loads backups on server selection and clears a previous server's selected backup", async () => {
     let resolveBravo!: (page: HostingPage<Backup>) => void;
     request.mockResolvedValueOnce({ items: [backup], nextCursor: null });
@@ -73,20 +92,15 @@ it("retries failed backup reads and loads older pages without keeping a stale se
     expect(request.mock.calls[2]?.[0].input).toMatchObject({ serverId: "server-a", cursor: "older-page" });
     expect(submit().disabled).toBe(true);
 });
-it("offers only the selected channel's builds and sends pinning as one update request", async () => {
+// GHCR is the only release source of truth: Update installs the channel's current build and never names one.
+it("sends Update server with a null build so the server follows its channel", async () => {
     request.mockResolvedValue({ outcome: "enqueued", job: { jobId: "job-a", serverId: "server-a", action: "update", state: "queued" } });
-    await act(async () => root.render(<ControlPlaneActionCard operation="update-server" title="Update server" description="Update"
-        fields={[servers, { name: "buildId", label: "Build", kind: "select", required: true, options: [
-            { label: "Latest", value: "__latest__" },
-            { label: "Pinned version: v0.1.5 · Public", value: "stable-build", releaseChannel: "stable" },
-            { label: "Nightly release", value: "nightly-build", releaseChannel: "nightly" },
-        ] }]} />));
+    await act(async () => root.render(<ControlPlaneActionCard operation="update-server" title="Update server" description="Update" fields={[servers]} />));
     await select("serverId", 1);
-    expect(container.querySelector('option[value="nightly-build"]')).toBeNull();
-    await select("buildId", 2);
     await act(async () => container.querySelector("form")!.requestSubmit());
     expect(request).toHaveBeenCalledOnce();
-    expect(request.mock.calls[0]?.[0]).toMatchObject({ operation: "update-server", input: { serverId: "server-a", buildId: "stable-build", expectedUpdatedAt: "2026-09-06T12:00:00Z" } });
+    expect(request.mock.calls[0]?.[0]).toMatchObject({ operation: "update-server" });
+    expect(request.mock.calls[0]?.[0].input).toEqual({ serverId: "server-a", expectedUpdatedAt: "2026-09-06T12:00:00Z", buildId: null });
 });
 
 it("resets the server and backup state with the form after an action", async () => {
@@ -97,21 +111,6 @@ it("resets the server and backup state with the form after an action", async () 
     expect(submit().disabled).toBe(true);
     expect(container.querySelector('select[name="backupId"]')).toBeNull();
     expect(container.querySelector<HTMLSelectElement>('select[name="serverId"]')?.value).toBe("");
-});
-
-// Follow and keep must remain distinct transport intents when changing a version pin.
-it("sends null for Follow channel and omits the build for Keep current selection", async () => {
-    request.mockResolvedValue({ outcome: "enqueued" });
-    await act(async () => root.render(<ControlPlaneActionCard operation="update-server" title="Update" description="Update"
-        fields={[servers, { name: "buildId", label: "Version selection", kind: "select", required: true, options: [
-            { label: "Follow channel", value: "__latest__" }, { label: "Keep current selection", value: "__keep__" },
-        ] }]} />));
-    await select("serverId", 1); await select("buildId", 1);
-    await act(async () => container.querySelector("form")!.requestSubmit());
-    expect(request.mock.calls[0][0].input.buildId).toBeNull();
-    await select("buildId", 2);
-    await act(async () => container.querySelector("form")!.requestSubmit());
-    expect(request.mock.calls[1][0].input).not.toHaveProperty("buildId");
 });
 
 it("continues a stale job with unchanged intent and preserves selections across refreshed props", async () => {
@@ -145,20 +144,17 @@ it("refreshes non-replayable stale actions without clearing the form or resubmit
     expect(container.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("Keep settings intent");
     expect(container.querySelector<HTMLSelectElement>('select[name="serverId"]')!.selectedIndex).toBe(1);
 });
-it("onboards the selected VPS with the provider the inventory listed it under", async () => {
-    request.mockResolvedValueOnce({ outcome: "registered" });
-    const value = JSON.stringify({ provider: "contabo-vps", serviceName: "203779521" });
-    await act(async () => root.render(<ControlPlaneActionCard operation="onboard-vps-host" title="Onboard" description="Onboard"
-        fields={[{ name: "host", label: "Available VPS", kind: "select", required: true, defaultValue: value,
-            options: [{ label: "Contabo VPS · 203779521", value }] }]} />));
-    await act(async () => container.querySelector("form")!.requestSubmit());
-    expect(request).toHaveBeenCalledOnce();
-    expect(request.mock.calls[0]?.[0]).toMatchObject({
-        operation: "onboard-vps-host",
-        input: { provider: "contabo-vps", serviceName: "203779521", mode: "enroll" },
-    });
-    expect(request.mock.calls[0]?.[0].input).not.toHaveProperty("host");
-    expect(push).toHaveBeenCalledWith("/admin/control-plane?view=vps");
+it("keeps the chosen server when a refresh brings a new generation of the default server", async () => {
+    const at = (updatedAt: string): AdminActionField => ({ ...servers, defaultValue: JSON.stringify({ id: "server-a", updatedAt }),
+        options: servers.options!.map((option) => option.value === "server-a" ? { ...option, updatedAt } : option) });
+    const renderCard = (field: AdminActionField) => act(async () => root.render(<ControlPlaneActionCard operation="update-server"
+        title="Update" description="Update" fields={[field]} />));
+    await renderCard(at("2026-09-06T12:00:00Z"));
+    await select("serverId", 2);
+    await renderCard(at("2026-09-07T12:00:00Z"));
+    const chosen = container.querySelector<HTMLSelectElement>('select[name="serverId"]')!;
+    expect(chosen.selectedIndex).toBe(2);
+    expect(JSON.parse(chosen.value)).toMatchObject({ id: "server-b" });
 });
 
 it("names an optional select's empty choice and sends a provider pin only when one is chosen", async () => {

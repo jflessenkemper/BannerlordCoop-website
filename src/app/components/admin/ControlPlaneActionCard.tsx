@@ -2,6 +2,7 @@
 
 import { CircleHelp, LoaderCircle, Play, TriangleAlert } from "lucide-react";
 import { requestControlPlaneAdminWithRefresh } from "@/app/lib/control-plane/stale-request";
+import { continueBatchMaintenance } from "@/app/lib/control-plane/batch-maintenance";
 import { getSupabaseBrowserClient } from "@/app/lib/supabase/client";
 import {
     adminActionOptionValue,
@@ -11,7 +12,7 @@ import {
     presentControlPlaneOperationResult,
     type ControlPlaneOperationResultLink,
 } from "@/app/lib/control-plane/presentation";
-import { parseVpsHostSelection } from "@/app/lib/control-plane/vps-providers";
+import { parseVpsHostSelection, PROVIDER_VPS_OPERATION } from "@/app/lib/control-plane/vps-providers";
 import { ControlPlaneBackupPicker } from "./ControlPlaneBackupPicker";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -21,7 +22,6 @@ export type AdminActionOption = {
     label: string;
     value: string;
     updatedAt?: string;
-    releaseChannel?: "stable" | "nightly";
 };
 
 export type AdminActionField = {
@@ -50,6 +50,7 @@ export function ControlPlaneActionCard({
     help,
     destructiveReason,
     unavailableReason,
+    submitLabel = "Run",
 }: {
     operation: string;
     title: string;
@@ -60,10 +61,13 @@ export function ControlPlaneActionCard({
     destructiveReason?: string;
     // Page-supplied reason the action cannot run now; the card stays mounted but its submit is disabled.
     unavailableReason?: string;
+    // The submit button's label while the action can run.
+    submitLabel?: string;
 }) {
     const router = useRouter();
     const { cardRef, isTargeted } = useOperationTarget(operation);
     const [pending, setPending] = useState(false);
+    const batchResume = useRef<{ intent: string; requestId: string; cursor?: string } | null>(null);
     const [result, setResult] = useState<{
         ok: boolean;
         message: string;
@@ -74,9 +78,6 @@ export function ControlPlaneActionCard({
     const [backupReady, setBackupReady] = useState(false);
     const [formRevision, setFormRevision] = useState(0);
     const selectedServer = serverField?.options?.find((option) => option.value === selectedTargetId(serverValue));
-    const effectiveFields = fields.map((field) => field.name === "buildId" && operation === "update-server"
-        ? { ...field, options: field.options?.filter((option) => !option.releaseChannel || option.releaseChannel === selectedServer?.releaseChannel) }
-        : field);
     const needsBackup = fields.some((field) => field.kind === "backup");
     const unavailableField = fields.find((field) => (
         field.required === true
@@ -85,6 +86,7 @@ export function ControlPlaneActionCard({
     ));
     const blockedReason = unavailableReason
         ?? (unavailableField ? `No eligible ${unavailableField.label.toLowerCase()} is currently available.` : null);
+    const buttonLabel = submitButtonLabel(pending, blockedReason, submitLabel);
 
     async function submit(formData: FormData) {
         if (pending) return;
@@ -94,21 +96,32 @@ export function ControlPlaneActionCard({
         setPending(true);
         setResult(null);
         try {
-            const input = buildInput(effectiveFields, formData);
+            const input = buildInput(fields, formData);
             applyControlPlaneOperationDefaults(operation, input);
             normalizeOperationInput(operation, input);
             const requestId = crypto.randomUUID();
             const { data: { session } } = await getSupabaseBrowserClient().auth.getSession();
             if (!session?.access_token) throw new Error("Authentication is required.");
-            const response = await requestControlPlaneAdminWithRefresh({
+            const options = {
                 accessToken: session.access_token,
                 requestId,
                 operation,
                 ...(fields.length === 0 ? {} : { input }),
-            }, () => router.refresh());
+            };
+            const send = (request: typeof options) => requestControlPlaneAdminWithRefresh(request, () => router.refresh());
+            let response: unknown;
+            if (operation === "batch-maintenance") {
+                const intent = JSON.stringify(input);
+                const batch = batchResume.current?.intent === intent ? batchResume.current : { intent, requestId };
+                batchResume.current = batch;
+                response = await continueBatchMaintenance(batch, input, page => send({ ...options, ...page }));
+                batchResume.current = null;
+            } else {
+                response = await send(options);
+            }
             setResult({ ok: true, ...presentControlPlaneOperationResult(operation, response) });
-            if (operation === "onboard-vps-host") router.push("/admin/control-plane?view=vps");
-            else router.refresh();
+            // Every card refreshes the current view in place, so the result stays visible beside the updated state.
+            router.refresh();
         } catch (error) {
             setResult({
                 ok: false,
@@ -162,9 +175,9 @@ export function ControlPlaneActionCard({
                 }
             }} className="mt-4 flex flex-1 flex-col">
                 <div className="grid gap-3">
-                    {effectiveFields.map((field) => field.kind === "backup"
+                    {fields.map((field) => field.kind === "backup"
                         ? <ControlPlaneBackupPicker key={`${serverValue}:${formRevision}`} serverId={selectedServer?.value ?? null} onReady={setBackupReady} />
-                        : <ActionField key={field.name === "buildId" ? `${field.name}:${serverValue}` : `${field.name}:${formRevision}`} field={field} />)}
+                        : <ActionField key={`${field.name}:${formRevision}:${defaultValueKey(field)}`} field={field} />)}
                 </div>
                 {blockedReason !== null && <p className="mt-3 text-xs leading-5 text-amber-300">{blockedReason}</p>}
                 <div className="mt-auto pt-4">
@@ -174,13 +187,7 @@ export function ControlPlaneActionCard({
                         className="inline-flex min-h-10 w-full items-center justify-center gap-2 border border-crimson bg-crimson px-4 font-label text-[0.68rem] font-semibold uppercase tracking-[0.12em] text-white transition-colors hover:bg-crimson-hover disabled:cursor-wait disabled:opacity-60"
                     >
                         {pending ? <LoaderCircle aria-hidden="true" className="size-4 animate-spin" /> : <Play aria-hidden="true" className="size-3.5" />}
-                        {pending
-                            ? "Working"
-                            : blockedReason !== null
-                                ? "Unavailable"
-                                : operation === "onboard-vps-host"
-                                    ? "Onboard VPS"
-                                    : "Run"}
+                        {buttonLabel}
                     </button>
                 </div>
             </form>
@@ -208,8 +215,15 @@ export function ControlPlaneActionCard({
         </article>
     );
 }
+/** The submit button's text: working while pending, unavailable while blocked, else the action's own label. */
+function submitButtonLabel(pending: boolean, blockedReason: string | null, submitLabel: string) {
+    if (pending) return "Working";
+    if (blockedReason !== null) return "Unavailable";
+    return submitLabel;
+}
+
 /** Scrolls to, focuses and briefly highlights an operation card whenever the URL hash names its operation. */
-export function useOperationTarget(operation: string) {
+function useOperationTarget(operation: string) {
     const cardRef = useRef<HTMLElement>(null);
     const [isTargeted, setIsTargeted] = useState(false);
     useEffect(() => {
@@ -322,6 +336,14 @@ function ActionField({ field }: { field: AdminActionField }) {
         </label>
     );
 }
+/** Identifies a field's default so its control remounts when the default changes; server and job fields key on the
+ *  target id alone, because a refreshed generation of the same target must not discard the administrator's choice. */
+function defaultValueKey(field: AdminActionField): string {
+    const value = String(field.defaultValue ?? "");
+    if (field.kind === "server" || field.kind === "job") return selectedTargetId(value) ?? "";
+    return value;
+}
+
 function selectedTargetId(value: string): string | null {
     if (!value) return null;
     return (JSON.parse(value) as { id: string }).id;
@@ -395,14 +417,10 @@ function setPath(target: Record<string, unknown>, path: string, value: unknown) 
 
 /** Reshapes collected form values into the exact wire input each operation expects. */
 function normalizeOperationInput(operation: string, input: Record<string, unknown>) {
-    if (operation === "onboard-vps-host") {
+    if (operation === PROVIDER_VPS_OPERATION) {
         const { provider, serviceName } = parseVpsHostSelection(input.host);
         delete input.host;
         Object.assign(input, { provider, serviceName, mode: "enroll" });
-    }
-    if (operation === "update-server") {
-        if (input.buildId === "__keep__") delete input.buildId;
-        else if (input.buildId === "__latest__") input.buildId = null;
     }
     if (operation === "reset-password") {
         const choice = input.choice as Record<string, unknown> | undefined;

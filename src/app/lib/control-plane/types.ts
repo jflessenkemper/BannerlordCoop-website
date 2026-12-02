@@ -19,7 +19,6 @@ export type ManagedServer = {
     releaseChannel: "stable" | "nightly";
     installedBuildId: string | null;
     desiredBuildId: string | null;
-    pinnedBuildId: string | null;
     maintenanceSlot: string;
     activeSaveId: string | null;
     connectionHostname: string | null;
@@ -44,6 +43,8 @@ export type MyServerSummary = Pick<
 > & {
     subscriptionHold?: { state: "held" | "removal-pending"; reason: "subscription-funding-lapsed"; removalDueAt: string; canExportSave: boolean } | null;
     runtimeInsight?: import("../hosting/owner-runtime-insight").OwnerRuntimeInsight;
+    /** Present only when the optional insight was rejected, so the page can explain the degraded view. */
+    runtimeInsightWarning?: import("../hosting/owner-runtime-insight").OwnerRuntimeInsightValidationIssue;
     accessRole: "owner" | "manager" | "support" | "admin";
     // Client mod version of the installed build; null before the first install, missing from older control planes.
     installedVersion?: string | null;
@@ -56,7 +57,7 @@ export type MyServerSummary = Pick<
     // Optional for older deployments; independent of the visibility rollout.
     connectionIp?: string | null;
     gamePorts?: number[];
-    // True only when the installed build can run a War Sails campaign; missing from older control planes.
+    // Verified support for the installed build. Missing means support is unknown.
     warSailsCapable?: boolean;
 };
 
@@ -210,7 +211,13 @@ export type AuditEvent = {
     occurredAt: string;
 };
 
-export type HostingPage<T> = { items: T[]; nextCursor: string | null };
+export type HostingPage<T> = {
+    items: T[];
+    nextCursor: string | null;
+    /** Set by bounded website reads when the server stopped at its page budget. */
+    partial?: boolean;
+    pagesRead?: number;
+};
 
 export type HostingAdminHostResources = {
     observedAt: string;
@@ -246,6 +253,15 @@ export type HostingAdminVpsHost = {
     totalSlots: number;
     runningServers: number;
     availableServers: number;
+    provenServers?: number;
+    slotAvailability?: {
+        ready: number;
+        launchProven: number;
+        storageObservedAt: string | null;
+        reasons: Array<"storage_evidence_missing" | "storage_evidence_stale" | "storage_identity_changed" | "storage_reserve"
+            | "host_memory" | "shared_image_commission" | "slot_health"
+            | "slot_target" | "runner_onboarding" | "runner_update" | "host_decommission" | "native_ram_commission">;
+    };
     occupiedSlots: Array<{
         slotIndex: number;
         gamePort: number;
@@ -255,6 +271,8 @@ export type HostingAdminVpsHost = {
         ownerAccountId?: string | null;
         operationState: string;
         resources?: HostingServerResources | null;
+        /** Effective runner quota; absent on older control planes. */
+        storage?: { usedBytes: number; quotaBytes: number | null } | null;
     }>;
     cost: {
         priceInMicrocents: number;
@@ -342,6 +360,7 @@ export type HostingResolveVpsSlotDecommissionResult = {
 };
 
 export type HostingAdminVpsInventory = {
+    nextCursor?: string | null;
     liveDataIncluded?: boolean;
     controlPlaneHost: HostingAdminHostResources | null;
     hosts: HostingAdminVpsHost[];
@@ -361,14 +380,14 @@ export type HostingAdminVpsAvailableHost = {
     label: string;
 };
 
+/** Browser projection of an outstanding region request. */
 export type HostingAdminRegionRequest = {
+    requesterLabel?: string | null;
     requestId: string;
-    guildId: string;
     discordUserId: string;
     region: string;
-    status: "outstanding";
     createdAt: string;
-    requesterEmail: string | null;
+    canNotify: boolean;
     allocatedRegions: string[];
     notifiedAt: string | null;
 };
@@ -381,9 +400,8 @@ export type HostingAdminRegionRequestNotification = {
 };
 
 export type OperationsData = {
-    overview: Pick<Overview, "controls" | "servers" | "jobs" | "stableBuilds" | "nightlyBuilds">;
+    overview: Pick<Overview, "controls" | "servers" | "jobs">;
     inventory: HostingAdminVpsInventory;
-    vpsProviderError: string | null;
     selectedServer: ManagedServer | null;
     hostingRegions: HostingRegionCatalogRead;
 };
@@ -396,10 +414,11 @@ export type HostingRegionCatalogRead =
     | { regions: HostingAdminRegionEntry[]; error: null }
     | { regions: null; error: string };
 
-/** The VPS view's data: registered hosts and the stored catalog placements that label them (null when unreadable). */
+/** The VPS view's data: registered hosts and the stored catalog read whose placements label them and feed manual entry. */
 export type VpsViewData = {
     inventory: HostingAdminVpsInventory;
-    regionCatalog: HostingRegionPayload[] | null;
+    hostingRegions: HostingRegionCatalogRead;
+    ownerLabels?: Readonly<Record<string, string>>;
 };
 
 /** The Relocate view's data: servers, the slots they occupy, the catalog that places hosts in regions, and active jobs. */
@@ -1108,8 +1127,6 @@ export type Overview = {
     controls: GlobalControls;
     servers: HostingPage<ManagedServer>;
     jobs: HostingPage<HostingJob>;
-    stableBuilds: HostingPage<ReleaseBuild>;
-    nightlyBuilds: HostingPage<ReleaseBuild>;
 };
 
 /** Current data rendered by the Overview pane, without unused detail reads. */

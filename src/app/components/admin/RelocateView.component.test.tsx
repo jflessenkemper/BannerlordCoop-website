@@ -21,7 +21,7 @@ function server(serverId: string, displayName: string, friendlyRegion: string): 
         serverId, displayName, friendlyRegion, ownerDiscordUserId: "123456789012345678", ownerAccountId: null,
         provider: "ovhcloud-vps", providerResourceId: null, providerLocationId: null, desiredState: "running",
         observedVmState: "running", observedGameState: "running", operationState: "running", releaseChannel: "stable",
-        installedBuildId: null, desiredBuildId: null, pinnedBuildId: null, maintenanceSlot: "sunday-0400", activeSaveId: null,
+        installedBuildId: null, desiredBuildId: null, maintenanceSlot: "sunday-0400", activeSaveId: null,
         connectionHostname: null, connectionIp: null, gamePorts: [], deletionDueAt: null, lastHealthCheckAt: null,
         lastErrorCode: null, createdAt: "2026-10-01T00:00:00.000Z", updatedAt: "2026-10-16T12:00:00.000Z",
     };
@@ -100,12 +100,18 @@ it("places each server on its VPS slot and keeps relocations ahead of other acti
     ]);
 });
 
-it("offers other hosts by catalog region, with full regions and hosts marked", () => {
+it("offers other hosts by catalog region, with unavailable regions and hosts marked", () => {
     expect(relocationTargets(hosts, catalog, "vps-uk-a")).toEqual([
         { region: "france", label: "France", freeSlots: 1, hosts: [{ name: "vps-fr-a", freeSlots: 1 }, { name: "vps-fr-b", freeSlots: 0 }] },
         { region: "germany", label: "Germany", freeSlots: 0, hosts: [{ name: "vps-de-a", freeSlots: 0 }] },
     ]);
     expect(relocationTargets(hosts, catalog, "vps-fr-a").map((target) => target.region)).toEqual(["france", "united-kingdom", "germany"]);
+});
+
+it("uses launch-proven admissible relocation candidates instead of the larger create count", () => {
+    const target = host("vps-proof", "FR", 5, []);
+    expect(relocationTargets([{ ...target, provenServers: 2 }], catalog, null)[0]?.freeSlots).toBe(2);
+    expect(relocationTargets([{ ...target, provenServers: 0 }], catalog, null)[0]?.freeSlots).toBe(0);
 });
 
 it("disables Relocate while a server is already relocating or another job is running", async () => {

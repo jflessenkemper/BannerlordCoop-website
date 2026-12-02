@@ -20,11 +20,19 @@ it("uses only common messages outside home and preserves download links and dial
         expect(container.contains(dialog)).toBe(false);
         expect(dialog.textContent).toContain(common["download.description"]);
         expect(dialog.textContent).toContain(common["download.installer.description"]);
-        expect([...dialog.querySelectorAll("a")].map((link) => link.href)).toEqual([
-            "https://bannerlordcoop-nightly-gateway.garrett-luskey.workers.dev/",
+        const links = [...dialog.querySelectorAll("a")];
+        expect(links.map((link) => link.href)).toEqual([
+            new URL("/download/mod", window.location.origin).href,
+            new URL("/download/server", window.location.origin).href,
+            new URL("/nightly", window.location.origin).href,
             "https://steamcommunity.com/sharedfiles/filedetails/?id=3770450698",
             "https://www.nexusmods.com/mountandblade2bannerlord/mods/2387",
             "https://www.moddb.com/mods/bannerlord-coop",
+        ]);
+        // Direct downloads stay in this tab so the browser saves the archive instead of opening a blank one.
+        expect(links.slice(0, 2).map((link) => [link.textContent, link.target])).toEqual([
+            [`${common["download.direct.mod"]}${common["download.direct.modDetail"]}`, ""],
+            [`${common["download.direct.server"]}${common["download.direct.serverDetail"]}`, ""],
         ]);
         const close = dialog.querySelector("button")!;
         expect(close.getAttribute("aria-label")).toBe(common["download.close"]);
